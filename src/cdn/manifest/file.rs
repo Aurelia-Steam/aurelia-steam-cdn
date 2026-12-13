@@ -214,6 +214,7 @@ impl ManifestFile {
             out.set_len(self.size).await.map_err(Error::Io)?;
         }
 
+        let disk = self.inner.disk_checks();
         let tasks = self
             .chunks()
             .iter()
@@ -235,6 +236,7 @@ impl ManifestFile {
                 };
                 AbortOnDrop(tokio::spawn(job.run(
                     semaphore.clone(),
+                    disk.clone(),
                     abort_signal.clone(),
                     on_progress.clone(),
                 )))
@@ -323,6 +325,7 @@ impl ChunkJob {
     async fn run(
         self,
         semaphore: Arc<Semaphore>,
+        disk: Arc<Semaphore>,
         abort_signal: Option<Arc<AtomicBool>>,
         on_progress: Option<ProgressFn>,
     ) -> Result<(u64, Option<Vec<u8>>), Error> {
@@ -334,15 +337,22 @@ impl ChunkJob {
         if aborted() {
             return Ok((self.offset, None));
         }
+        // Disk checks don't hold back downloads.
+        if self.check_disk {
+            let _check = disk.acquire_owned().await?;
+            if aborted() {
+                return Ok((self.offset, None));
+            }
+            if self.on_disk().await? {
+                tracing::debug!("Verified chunk {}", self.id);
+                if let Some(cb) = &on_progress {
+                    cb(self.size as u64, true);
+                }
+                return Ok((self.offset, None));
+            }
+        }
         let _permit = semaphore.acquire_owned().await?;
         if aborted() {
-            return Ok((self.offset, None));
-        }
-        if self.check_disk && self.on_disk().await? {
-            tracing::debug!("Verified chunk {}", self.id);
-            if let Some(cb) = &on_progress {
-                cb(self.size as u64, true);
-            }
             return Ok((self.offset, None));
         }
         let data = self
