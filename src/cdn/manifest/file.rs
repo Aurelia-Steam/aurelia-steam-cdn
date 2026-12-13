@@ -22,11 +22,11 @@ pub const FLAG_DIRECTORY: u32 = 64;
 /// Steam EDepotFileFlag::Symlink bit.
 pub const FLAG_SYMLINK: u32 = 512;
 
-/// First bytes of executables a depot may ship without `FLAG_EXECUTABLE`.
-#[cfg(unix)]
 /// Chunks of one file read back from disk at a time.
 const DISK_CHECKS: usize = 4;
 
+/// First bytes of executables a depot may ship without `FLAG_EXECUTABLE`.
+#[cfg(unix)]
 const EXECUTABLE_MAGIC: &[&[u8]] = &[
     b"\x7fELF",
     b"#!",
