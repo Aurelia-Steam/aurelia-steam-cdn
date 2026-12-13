@@ -22,9 +22,6 @@ pub const FLAG_DIRECTORY: u32 = 64;
 /// Steam EDepotFileFlag::Symlink bit.
 pub const FLAG_SYMLINK: u32 = 512;
 
-/// Chunks of one file read back from disk at a time.
-const DISK_CHECKS: usize = 4;
-
 /// First bytes of executables a depot may ship without `FLAG_EXECUTABLE`.
 #[cfg(unix)]
 const EXECUTABLE_MAGIC: &[&[u8]] = &[
@@ -217,7 +214,7 @@ impl ManifestFile {
             out.set_len(self.size).await.map_err(Error::Io)?;
         }
 
-        let disk = Arc::new(Semaphore::new(DISK_CHECKS));
+        let disk = self.inner.disk_checks();
         let tasks = self
             .chunks()
             .iter()

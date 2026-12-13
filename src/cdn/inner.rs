@@ -9,6 +9,7 @@ use steam_vent_proto::steammessages_clientserver_appinfo::{
     CMsgClientPICSProductInfoRequest, CMsgClientPICSProductInfoResponse,
     cmsg_client_picsproduct_info_request::AppInfo,
 };
+use tokio::sync::Semaphore;
 
 use crate::{Error, web_api::content_service::CDNServer};
 
@@ -24,6 +25,8 @@ const _: () = assert!(MAX_CHUNK_BODY > crate::utils::lzma::MAX_CHUNK_LEN);
 pub(crate) const MAX_MANIFEST_BODY: usize = 512 << 20;
 /// Failures before a host is benched.
 pub(crate) const BENCH_STRIKES: u32 = 3;
+/// Chunks read back from disk at once.
+pub(crate) const DISK_CHECKS: usize = 8;
 
 #[derive(Debug)]
 pub(crate) struct InnerClient {
@@ -36,6 +39,8 @@ pub(crate) struct InnerClient {
     next: AtomicUsize,
     /// Optional shared rate limit.
     limiter: OnceLock<Arc<RateLimiter>>,
+    /// Disk checks across all files.
+    disk_checks: Arc<Semaphore>,
 }
 
 /// Index to use, skipping benched hosts.
@@ -272,6 +277,7 @@ impl InnerClient {
             strikes: Vec::new(),
             next: AtomicUsize::new(0),
             limiter: OnceLock::new(),
+            disk_checks: Arc::new(Semaphore::new(DISK_CHECKS)),
         }
     }
 
@@ -283,6 +289,11 @@ impl InnerClient {
     /// The active limit, if any.
     pub fn limiter(&self) -> Option<&Arc<RateLimiter>> {
         self.limiter.get().filter(|l| l.is_limited())
+    }
+
+    /// Shared slots for disk checks.
+    pub fn disk_checks(&self) -> Arc<Semaphore> {
+        self.disk_checks.clone()
     }
 
     /// Replace the pool, in preference order.
