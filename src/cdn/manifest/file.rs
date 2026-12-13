@@ -200,6 +200,11 @@ impl ManifestFile {
         let semaphore = limit.unwrap_or_else(|| Arc::new(Semaphore::new(4)));
 
         let metadata_before = tokio::fs::metadata(target_path).await;
+        #[cfg(unix)]
+        let read_only = match &metadata_before {
+            Ok(metadata) => make_owner_writable(target_path, metadata).await?,
+            Err(_) => None,
+        };
         let file_exists_before = metadata_before.is_ok();
         let current_len_before = metadata_before.map(|m| m.len()).unwrap_or(0);
 
@@ -246,6 +251,8 @@ impl ManifestFile {
         write_chunks(&mut out, results, abort_signal.as_deref()).await?;
 
         #[cfg(unix)]
+        drop(read_only);
+        #[cfg(unix)]
         self.apply_unix_mode(target_path).await?;
 
         Ok(())
@@ -277,6 +284,35 @@ impl ManifestFile {
             .map_err(Error::Io)?;
         Ok(())
     }
+}
+
+/// Restores a read-only file's permissions when dropped.
+#[cfg(unix)]
+struct ReadOnly<'a>(&'a std::path::Path, std::fs::Permissions);
+
+#[cfg(unix)]
+impl Drop for ReadOnly<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.0, self.1.clone());
+    }
+}
+
+/// Add owner write to a read-only file until the guard drops.
+#[cfg(unix)]
+async fn make_owner_writable<'a>(
+    path: &'a std::path::Path,
+    metadata: &std::fs::Metadata,
+) -> Result<Option<ReadOnly<'a>>, Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode();
+    if mode & 0o200 != 0 {
+        return Ok(None);
+    }
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o200))
+        .await
+        .map_err(Error::Io)?;
+    Ok(Some(ReadOnly(path, metadata.permissions())))
 }
 
 /// `(bytes, reused_from_disk)` progress callback.
@@ -574,6 +610,32 @@ mod disk_chunk_tests {
                 .await
                 .unwrap(),
             DiskChunk::Missing
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_files_get_owner_write_until_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cdn-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.bin");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let metadata = std::fs::metadata(&path).unwrap();
+        let read_only = make_owner_writable(&path, &metadata).await.unwrap();
+        assert_eq!(mode(), 0o755);
+        drop(read_only);
+        assert_eq!(mode(), 0o555);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert!(
+            make_owner_writable(&path, &metadata)
+                .await
+                .unwrap()
+                .is_none()
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
