@@ -201,17 +201,23 @@ impl ManifestFile {
 
         let metadata_before = tokio::fs::metadata(target_path).await;
         let file_exists_before = metadata_before.is_ok();
-        let current_len_before = metadata_before.map(|m| m.len()).unwrap_or(0);
+        let current_len_before = metadata_before.as_ref().map(|m| m.len()).unwrap_or(0);
 
-        let mut out = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .open(target_path)
-            .await
-            .map_err(Error::Io)?;
+        // Opened only when a chunk changes.
+        let mut opener = FileOpener {
+            path: target_path,
+            #[cfg(unix)]
+            metadata: metadata_before.as_ref().ok(),
+            #[cfg(unix)]
+            read_only: None,
+        };
 
-        if current_len_before != self.size {
-            out.set_len(self.size).await.map_err(Error::Io)?;
+        // New or resized files: write now.
+        let mut out = None;
+        if !file_exists_before || current_len_before != self.size {
+            let file = opener.open().await?;
+            file.set_len(self.size).await.map_err(Error::Io)?;
+            out = Some(file);
         }
 
         let disk = self.inner.disk_checks();
@@ -245,8 +251,11 @@ impl ManifestFile {
             .collect::<FuturesUnordered<_>>();
 
         let results = tasks.map(|joined| joined.map_err(Error::from).and_then(|r| r));
-        write_chunks(&mut out, results, abort_signal.as_deref()).await?;
-
+        write_chunks(&mut out, &mut opener, results, abort_signal.as_deref()).await?;
+        drop(out);
+        // Restores a read-only mode.
+        #[cfg(unix)]
+        drop(opener);
         #[cfg(unix)]
         self.apply_unix_mode(target_path).await?;
 
@@ -278,6 +287,71 @@ impl ManifestFile {
             .await
             .map_err(Error::Io)?;
         Ok(())
+    }
+}
+
+/// Restores a read-only file's permissions when dropped.
+#[cfg(unix)]
+struct ReadOnly<'a>(&'a std::path::Path, std::fs::Permissions);
+
+#[cfg(unix)]
+impl Drop for ReadOnly<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.0, self.1.clone());
+    }
+}
+
+/// Add owner write to a read-only file until the guard drops.
+#[cfg(unix)]
+async fn make_owner_writable<'a>(
+    path: &'a std::path::Path,
+    metadata: &std::fs::Metadata,
+) -> Result<Option<ReadOnly<'a>>, Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode();
+    if mode & 0o200 != 0 {
+        return Ok(None);
+    }
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o200))
+        .await
+        .map_err(Error::Io)?;
+    Ok(Some(ReadOnly(path, metadata.permissions())))
+}
+
+/// Opens a chunk target for writing.
+trait OpenWriter {
+    type Writer: AsyncWriteExt + AsyncSeekExt + Unpin;
+
+    fn open(&mut self) -> impl Future<Output = Result<Self::Writer, Error>> + Send;
+}
+
+/// Target file, made writable on open.
+struct FileOpener<'a> {
+    path: &'a std::path::Path,
+    /// `None` when the file is new.
+    #[cfg(unix)]
+    metadata: Option<&'a std::fs::Metadata>,
+    #[cfg(unix)]
+    read_only: Option<ReadOnly<'a>>,
+}
+
+impl OpenWriter for FileOpener<'_> {
+    type Writer = tokio::fs::File;
+
+    async fn open(&mut self) -> Result<tokio::fs::File, Error> {
+        #[cfg(unix)]
+        if let Some(metadata) = self.metadata
+            && self.read_only.is_none()
+        {
+            self.read_only = make_owner_writable(self.path, metadata).await?;
+        }
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(self.path)
+            .await
+            .map_err(Error::Io)
     }
 }
 
@@ -438,13 +512,15 @@ async fn disk_chunk(
 /// Write `(offset, data)` results in arrival order.
 ///
 /// `None` data means the chunk was already on disk.
-async fn write_chunks<W, S>(
-    out: &mut W,
+/// Empty `out` opens on first write.
+async fn write_chunks<O, S>(
+    out: &mut Option<O::Writer>,
+    opener: &mut O,
     results: S,
     abort_signal: Option<&AtomicBool>,
 ) -> Result<(), Error>
 where
-    W: AsyncWriteExt + AsyncSeekExt + Unpin,
+    O: OpenWriter,
     S: Stream<Item = Result<(u64, Option<Vec<u8>>), Error>>,
 {
     let mut results = std::pin::pin!(results);
@@ -455,13 +531,20 @@ where
         let (offset, data) = result?;
         // Counted by the task on arrival.
         if let Some(data) = data {
-            out.seek(tokio::io::SeekFrom::Start(offset))
+            let file = match out {
+                Some(file) => file,
+                None => out.insert(opener.open().await?),
+            };
+            file.seek(tokio::io::SeekFrom::Start(offset))
                 .await
                 .map_err(Error::Io)?;
-            out.write_all(&data).await.map_err(Error::Io)?;
+            file.write_all(&data).await.map_err(Error::Io)?;
         }
     }
-    out.flush().await.map_err(Error::Io)
+    match out {
+        Some(file) => file.flush().await.map_err(Error::Io),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -515,32 +598,78 @@ mod write_tests {
         Ok((offset, Some(vec![byte; len])))
     }
 
+    /// Counts opens of a 12-byte buffer.
+    #[derive(Default)]
+    struct Opens(usize);
+
+    impl OpenWriter for Opens {
+        type Writer = std::io::Cursor<Vec<u8>>;
+
+        async fn open(&mut self) -> Result<Self::Writer, Error> {
+            self.0 += 1;
+            Ok(std::io::Cursor::new(vec![0u8; 12]))
+        }
+    }
+
     #[tokio::test]
     async fn out_of_order_chunks_land_at_their_offsets() {
-        let mut out = std::io::Cursor::new(vec![0u8; 12]);
+        let mut out = Some(std::io::Cursor::new(vec![0u8; 12]));
         let results = futures::stream::iter(vec![
             chunk(8, b'c', 4),
             Ok((4, None)), // already on disk
             chunk(0, b'a', 4),
         ]);
-        write_chunks(&mut out, results, None).await.unwrap();
-        assert_eq!(out.into_inner(), b"aaaa\0\0\0\0cccc".to_vec());
+        write_chunks(&mut out, &mut Opens::default(), results, None)
+            .await
+            .unwrap();
+        assert_eq!(out.unwrap().into_inner(), b"aaaa\0\0\0\0cccc".to_vec());
     }
 
     #[tokio::test]
     async fn abort_stops_before_the_next_write() {
-        let mut out = std::io::Cursor::new(vec![0u8; 4]);
+        let mut out = Some(std::io::Cursor::new(vec![0u8; 4]));
         let abort = AtomicBool::new(true);
         let results = futures::stream::iter(vec![chunk(0, b'a', 4)]);
-        write_chunks(&mut out, results, Some(&abort)).await.unwrap();
-        assert_eq!(out.into_inner(), vec![0u8; 4]);
+        write_chunks(&mut out, &mut Opens::default(), results, Some(&abort))
+            .await
+            .unwrap();
+        assert_eq!(out.unwrap().into_inner(), vec![0u8; 4]);
     }
 
     #[tokio::test]
     async fn a_failed_chunk_is_reported() {
-        let mut out = std::io::Cursor::new(vec![0u8; 4]);
+        let mut out = Some(std::io::Cursor::new(vec![0u8; 4]));
         let results = futures::stream::iter(vec![Err(Error::Unexpected("boom".into()))]);
-        assert!(write_chunks(&mut out, results, None).await.is_err());
+        assert!(
+            write_chunks(&mut out, &mut Opens::default(), results, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn chunks_all_on_disk_never_open() {
+        let mut opens = Opens::default();
+        let mut out = None;
+        let results = futures::stream::iter(vec![Ok((0, None)), Ok((4, None))]);
+        write_chunks(&mut out, &mut opens, results, None)
+            .await
+            .unwrap();
+        assert_eq!(opens.0, 0);
+        assert!(out.is_none());
+    }
+
+    #[tokio::test]
+    async fn first_changed_chunk_opens_once() {
+        let mut opens = Opens::default();
+        let mut out = None;
+        let results =
+            futures::stream::iter(vec![Ok((0, None)), chunk(4, b'b', 4), chunk(8, b'c', 4)]);
+        write_chunks(&mut out, &mut opens, results, None)
+            .await
+            .unwrap();
+        assert_eq!(opens.0, 1);
+        assert_eq!(out.unwrap().into_inner(), b"\0\0\0\0bbbbcccc".to_vec());
     }
 }
 
@@ -584,6 +713,32 @@ mod disk_chunk_tests {
                 .await
                 .unwrap(),
             DiskChunk::Missing
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_files_get_owner_write_until_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cdn-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.bin");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let metadata = std::fs::metadata(&path).unwrap();
+        let read_only = make_owner_writable(&path, &metadata).await.unwrap();
+        assert_eq!(mode(), 0o755);
+        drop(read_only);
+        assert_eq!(mode(), 0o555);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert!(
+            make_owner_writable(&path, &metadata)
+                .await
+                .unwrap()
+                .is_none()
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
