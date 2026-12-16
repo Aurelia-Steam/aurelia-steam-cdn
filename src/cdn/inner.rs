@@ -228,6 +228,17 @@ where
     Err(last)
 }
 
+/// Query string for a CDN auth token.
+pub(crate) fn auth_query(token: &str) -> String {
+    // Steam sends a whole query string
+    let query = token.trim_start_matches(['?', '&']);
+    if query.contains('=') {
+        format!("?{query}")
+    } else {
+        format!("?token={query}")
+    }
+}
+
 fn body_too_large(max_len: usize) -> Error {
     Error::Network(format!("response body exceeds {max_len} bytes"))
 }
@@ -448,9 +459,8 @@ impl InnerClient {
         let mut request = self.web_client.get(&url);
 
         if let Some(token) = &server.auth_token {
-            url.push_str("?token=");
-            url.push_str(token);
-            request = self.web_client.get(&url).header("x-cdn-auth-token", token);
+            url.push_str(&auth_query(token));
+            request = self.web_client.get(&url);
         }
 
         let response = request.send().await?;
@@ -546,6 +556,24 @@ mod tests {
         let data = b"chunk bytes!".to_vec();
         let hash = sha(&data);
         assert!(check_chunk("c", data, &hash, 11).is_err());
+    }
+
+    #[test]
+    fn auth_query_keeps_steams_query_string() {
+        for token in [
+            "?expiration_time=1&token=abc",
+            "?auth_key=1-0-0-abc",
+            "?t=1&k=abc",
+        ] {
+            assert_eq!(auth_query(token), token);
+        }
+    }
+
+    #[test]
+    fn auth_query_always_starts_a_query() {
+        assert_eq!(auth_query("&t=1&k=abc"), "?t=1&k=abc");
+        assert_eq!(auth_query("t=1&k=abc"), "?t=1&k=abc");
+        assert_eq!(auth_query("abc"), "?token=abc");
     }
 
     #[test]
