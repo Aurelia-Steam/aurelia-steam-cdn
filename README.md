@@ -7,7 +7,7 @@ This is the [Aurelia](https://github.com/Drackrath/Aurelia) fork of
 these ways:
 
 - Built on [aurelia-steam-vent](https://codeberg.org/Drackrath/aurelia-steam-vent)
-  0.7 (a steam-vent fork with per-session logon IDs) and reqwest 0.13, so it
+  0.9 (a steam-vent fork with per-session logon IDs) and reqwest 0.13, so it
   takes an `aurelia-steam-vent` connection. Protos come from `steam-vent-proto`.
 - Uses Rust edition 2024.
 - Supports Steam's VSZ/Zstd chunk containers.
